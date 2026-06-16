@@ -1,0 +1,17 @@
+# Binaries
+*.exe
+*.out
+*.test
+
+# Go workspace
+go.work
+go.work.sum
+
+# Coverage
+*.cover
+coverage.txt
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
