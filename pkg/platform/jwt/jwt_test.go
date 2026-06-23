@@ -6,11 +6,11 @@ import (
 )
 
 func TestSignVerifyRoundTrip(t *testing.T) {
-	tm := NewTokenManager(
-		WithSecret("test-secret"),
-		WithIssuer("kingler-test"),
-		WithAccessTTL(time.Minute),
-	)
+	tm := NewTokenManager(Config{
+		Secret:    "test-secret",
+		Issuer:    "kingler-test",
+		AccessTTL: time.Minute,
+	})
 
 	token, err := tm.SignAccessToken("user-1", "session-1")
 	if err != nil {
@@ -27,8 +27,8 @@ func TestSignVerifyRoundTrip(t *testing.T) {
 }
 
 func TestVerifyRejectsForeignSecret(t *testing.T) {
-	signer := NewTokenManager(WithSecret("secret-a"), WithIssuer("kingler-test"))
-	verifier := NewTokenManager(WithSecret("secret-b"), WithIssuer("kingler-test"))
+	signer := NewTokenManager(Config{Secret: "secret-a", Issuer: "kingler-test"})
+	verifier := NewTokenManager(Config{Secret: "secret-b", Issuer: "kingler-test"})
 
 	token, err := signer.SignAccessToken("user-1", "session-1")
 	if err != nil {
@@ -40,7 +40,7 @@ func TestVerifyRejectsForeignSecret(t *testing.T) {
 }
 
 func TestDefaultTTLs(t *testing.T) {
-	tm := NewTokenManager(WithSecret("x"))
+	tm := NewTokenManager(Config{Secret: "x"})
 	if tm.AccessTTL() != 15*time.Minute {
 		t.Fatalf("access ttl default = %v, want 15m", tm.AccessTTL())
 	}

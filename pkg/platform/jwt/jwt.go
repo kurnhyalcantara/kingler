@@ -1,12 +1,13 @@
 // Package jwt provides signing and verification of access tokens.
 //
-// Configuration uses functional options; WithSecret is required:
+// Configuration is a single Config struct, the source of truth;
+// cfg.Secret is required:
 //
-//	tm := jwt.NewTokenManager(
-//		jwt.WithSecret(cfg.Secret),
-//		jwt.WithIssuer("my-service"),
-//		jwt.WithAccessTTL(15*time.Minute),
-//	)
+//	tm := jwt.NewTokenManager(jwt.Config{
+//		Secret:    cfg.Secret,
+//		Issuer:    "my-service",
+//		AccessTTL: 15 * time.Minute,
+//	})
 package jwt
 
 import (
@@ -34,27 +35,16 @@ type Config struct {
 	RefreshTTL time.Duration
 }
 
-func defaultConfig() Config {
-	return Config{
-		AccessTTL:  15 * time.Minute,
-		RefreshTTL: 720 * time.Hour,
+// applyDefaults fills unset fields with sensible defaults.
+func (c Config) applyDefaults() Config {
+	if c.AccessTTL == 0 {
+		c.AccessTTL = 15 * time.Minute
 	}
+	if c.RefreshTTL == 0 {
+		c.RefreshTTL = 720 * time.Hour
+	}
+	return c
 }
-
-// Option overrides a default Config value.
-type Option func(*Config)
-
-// WithSecret sets the HS256 signing secret (required).
-func WithSecret(secret string) Option { return func(c *Config) { c.Secret = secret } }
-
-// WithIssuer sets the token issuer claim.
-func WithIssuer(issuer string) Option { return func(c *Config) { c.Issuer = issuer } }
-
-// WithAccessTTL sets the access token lifetime.
-func WithAccessTTL(d time.Duration) Option { return func(c *Config) { c.AccessTTL = d } }
-
-// WithRefreshTTL sets the refresh token lifetime.
-func WithRefreshTTL(d time.Duration) Option { return func(c *Config) { c.RefreshTTL = d } }
 
 // TokenManager signs and verifies access tokens. Usecases depend on this
 // concrete type via the small interfaces they define themselves.
@@ -65,13 +55,10 @@ type TokenManager struct {
 	refreshTTL time.Duration
 }
 
-// NewTokenManager builds a TokenManager from the given options. WithSecret is
-// required; a nil/empty secret produces a manager that fails to sign/verify.
-func NewTokenManager(opts ...Option) *TokenManager {
-	cfg := defaultConfig()
-	for _, o := range opts {
-		o(&cfg)
-	}
+// NewTokenManager builds a TokenManager from cfg. cfg.Secret is required; a
+// nil/empty secret produces a manager that fails to sign/verify.
+func NewTokenManager(cfg Config) *TokenManager {
+	cfg = cfg.applyDefaults()
 	return &TokenManager{
 		secret:     []byte(cfg.Secret),
 		issuer:     cfg.Issuer,

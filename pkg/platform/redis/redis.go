@@ -1,12 +1,11 @@
 // Package redis initializes the Redis client.
 //
-// Configuration uses sensible defaults overridable by the consumer via
-// functional options:
+// Configuration is a single Config struct, the source of truth:
 //
-//	client, err := redis.New(ctx,
-//		redis.WithAddr(cfg.Addr),
-//		redis.WithPassword(cfg.Password),
-//	)
+//	client, err := redis.New(ctx, redis.Config{
+//		Addr:     cfg.Addr,
+//		Password: cfg.Password,
+//	})
 package redis
 
 import (
@@ -23,28 +22,17 @@ type Config struct {
 	DB       int
 }
 
-func defaultConfig() Config {
-	return Config{Addr: "localhost:6379", DB: 0}
+// applyDefaults fills unset fields with sensible defaults.
+func (c Config) applyDefaults() Config {
+	if c.Addr == "" {
+		c.Addr = "localhost:6379"
+	}
+	return c
 }
 
-// Option overrides a default Config value.
-type Option func(*Config)
-
-// WithAddr sets the Redis server address (host:port).
-func WithAddr(addr string) Option { return func(c *Config) { c.Addr = addr } }
-
-// WithPassword sets the Redis auth password.
-func WithPassword(password string) Option { return func(c *Config) { c.Password = password } }
-
-// WithDB selects the Redis logical database.
-func WithDB(db int) Option { return func(c *Config) { c.DB = db } }
-
-// New creates a Redis client from the given options and verifies connectivity.
-func New(ctx context.Context, opts ...Option) (*redis.Client, error) {
-	cfg := defaultConfig()
-	for _, o := range opts {
-		o(&cfg)
-	}
+// New creates a Redis client from cfg and verifies connectivity.
+func New(ctx context.Context, cfg Config) (*redis.Client, error) {
+	cfg = cfg.applyDefaults()
 
 	client := redis.NewClient(&redis.Options{
 		Addr:     cfg.Addr,

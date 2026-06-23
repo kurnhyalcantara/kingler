@@ -1,13 +1,15 @@
 // Package telemetry initializes OpenTelemetry tracing and metrics
 // (Prometheus-exported) providers.
 //
-// Configuration uses functional options with sensible defaults:
+// Configuration is a single Config struct, the source of truth:
 //
-//	tel, err := telemetry.New(ctx,
-//		telemetry.WithService("my-service", "v1.2.3", "production"),
-//		telemetry.WithEnabled(true),
-//		telemetry.WithOTLPEndpoint("localhost:4317"),
-//	)
+//	tel, err := telemetry.New(ctx, telemetry.Config{
+//		Name:         "my-service",
+//		Version:      "v1.2.3",
+//		Env:          "production",
+//		Enabled:      true,
+//		OTLPEndpoint: "localhost:4317",
+//	})
 package telemetry
 
 import (
@@ -39,33 +41,16 @@ type Config struct {
 	SampleRatio  float64
 }
 
-func defaultConfig() Config {
-	return Config{
-		OTLPEndpoint: "localhost:4317",
-		SampleRatio:  1.0,
+// applyDefaults fills unset fields with sensible defaults.
+func (c Config) applyDefaults() Config {
+	if c.OTLPEndpoint == "" {
+		c.OTLPEndpoint = "localhost:4317"
 	}
-}
-
-// Option overrides a default Config value.
-type Option func(*Config)
-
-// WithService sets the resource attributes (service name, version, environment).
-func WithService(name, version, env string) Option {
-	return func(c *Config) {
-		c.Name = name
-		c.Version = version
-		c.Env = env
+	if c.SampleRatio == 0 {
+		c.SampleRatio = 1.0
 	}
+	return c
 }
-
-// WithEnabled toggles OTLP/gRPC trace export. Metrics are always available.
-func WithEnabled(enabled bool) Option { return func(c *Config) { c.Enabled = enabled } }
-
-// WithOTLPEndpoint sets the OTLP/gRPC trace export endpoint.
-func WithOTLPEndpoint(endpoint string) Option { return func(c *Config) { c.OTLPEndpoint = endpoint } }
-
-// WithSampleRatio sets the trace sampling ratio (0.0–1.0).
-func WithSampleRatio(ratio float64) Option { return func(c *Config) { c.SampleRatio = ratio } }
 
 // Telemetry holds the configured providers and the Prometheus scrape handler.
 type Telemetry struct {
@@ -77,13 +62,10 @@ type Telemetry struct {
 }
 
 // New configures global OTel tracer/meter providers and W3C propagation.
-// Traces are exported over OTLP/gRPC only when WithEnabled(true) is set;
-// metrics are always available via the Prometheus handler.
-func New(ctx context.Context, opts ...Option) (*Telemetry, error) {
-	cfg := defaultConfig()
-	for _, o := range opts {
-		o(&cfg)
-	}
+// Traces are exported over OTLP/gRPC only when cfg.Enabled is true; metrics
+// are always available via the Prometheus handler.
+func New(ctx context.Context, cfg Config) (*Telemetry, error) {
+	cfg = cfg.applyDefaults()
 
 	res, err := resource.Merge(resource.Default(), resource.NewWithAttributes(
 		semconv.SchemaURL,

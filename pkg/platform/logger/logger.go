@@ -1,12 +1,14 @@
 // Package logger initializes the application-wide slog logger.
 //
-// Configuration uses functional options with sensible defaults:
+// Configuration is a single Config struct, the source of truth:
 //
-//	log := logger.New(
-//		logger.WithLevel("info"),
-//		logger.WithFormat("json"),
-//		logger.WithService("my-service", "v1.2.3", "production"),
-//	)
+//	log := logger.New(logger.Config{
+//		Level:   "info",
+//		Format:  "json",
+//		Name:    "my-service",
+//		Version: "v1.2.3",
+//		Env:     "production",
+//	})
 package logger
 
 import (
@@ -26,36 +28,20 @@ type Config struct {
 	Env     string
 }
 
-func defaultConfig() Config {
-	return Config{Level: "info", Format: "json"}
+// applyDefaults fills unset fields with sensible defaults.
+func (c Config) applyDefaults() Config {
+	if c.Level == "" {
+		c.Level = "info"
+	}
+	if c.Format == "" {
+		c.Format = "json"
+	}
+	return c
 }
 
-// Option overrides a default Config value.
-type Option func(*Config)
-
-// WithLevel sets the minimum log level (debug|info|warn|error).
-func WithLevel(level string) Option { return func(c *Config) { c.Level = level } }
-
-// WithFormat selects the output format (json|text).
-func WithFormat(format string) Option { return func(c *Config) { c.Format = format } }
-
-// WithService stamps every record with the service name, version, and
-// environment.
-func WithService(name, version, env string) Option {
-	return func(c *Config) {
-		c.Name = name
-		c.Version = version
-		c.Env = env
-	}
-}
-
-// New builds a slog.Logger from the given options and sets it as the default
-// logger.
-func New(opts ...Option) *slog.Logger {
-	cfg := defaultConfig()
-	for _, o := range opts {
-		o(&cfg)
-	}
+// New builds a slog.Logger from cfg and sets it as the default logger.
+func New(cfg Config) *slog.Logger {
+	cfg = cfg.applyDefaults()
 
 	level := parseLevel(cfg.Level)
 
