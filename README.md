@@ -20,7 +20,8 @@ Everything lives under a single top-level `pkg/` folder.
 | `pkg/platform/jwt` | HS256 access-token signing & verification |
 | `pkg/platform/logger` | Structured slog logger with OTel trace correlation |
 | `pkg/platform/telemetry` | OpenTelemetry tracing + Prometheus metrics |
-| `pkg/platform/grpc` | gRPC server, grpc-gateway mux, loopback client |
+| `pkg/platform/grpc` | gRPC server, grpc-gateway mux, outbound clients & registry, service runner |
+| `pkg/platform/service` | Canonical catalog of platform service names and standard ports |
 | `pkg/platform/validator` | Struct validation (go-playground/validator) |
 | `pkg/apperror` | Transport-agnostic application error model |
 | `pkg/ctxutil` | Typed request-scoped context values (identity, request id) |
@@ -96,6 +97,53 @@ srv, health := kgrpc.NewServer(
 )
 
 mux := kgrpc.NewGatewayMux(middleware.GatewayOptions()...)
+```
+
+### Outbound clients + service runner
+
+Dial other services with `NewClient` (insecure by default, optional TLS), or
+manage a set of named connections with a `Clients` registry. `Run` owns the
+listeners and graceful shutdown so the composition root stays small — register
+your services on the server, then hand it to the runner.
+
+Service names and ports come from the shared `pkg/platform/service` catalog —
+the single source of truth both sides import, so a service's bind port and every
+caller's dial port cannot drift apart. Only the host is environment-specific and
+supplied by the consumer.
+
+```go
+import (
+    "context"
+
+    kgrpc "github.com/kurnhyalcantara/kingler/pkg/platform/grpc"
+    "github.com/kurnhyalcantara/kingler/pkg/platform/service"
+)
+
+auth := service.Registry[service.Auth]
+
+// Connect to other services. Host is per-environment; port is from the catalog.
+// Connections dial lazily.
+clients, err := kgrpc.NewClients(kgrpc.ClientsConfig{
+    string(service.Auth): {Target: auth.GRPCTarget(cfg.AuthHost)}, // insecure (trusted mesh)
+    // string(service.Orders): {Target: ..., TLS: tlsConf},        // TLS across networks
+})
+// authConn := clients.Get(string(service.Auth))
+
+srv, _ := kgrpc.NewServer(/* interceptors */)
+// pb.RegisterMyServiceServer(srv, impl)
+
+// Serve gRPC + gateway, trap SIGINT/SIGTERM, shut down gracefully, then
+// release resources via OnShutdown. Blocks until the process is stopped.
+err = kgrpc.Run(context.Background(), kgrpc.RunnerConfig{
+    GRPCServer:     srv,
+    GRPCAddr:       auth.GRPCListenAddr(), // ":50051" from the catalog
+    GatewayHandler: mux,
+    HTTPAddr:       auth.HTTPListenAddr(), // ":8081" from the catalog
+    OnShutdown: []func(context.Context) error{
+        clients.Close,
+        tel.Shutdown,
+    },
+})
 ```
 
 ## Requirements

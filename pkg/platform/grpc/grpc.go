@@ -8,7 +8,6 @@ import (
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
 	grpclib "google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
@@ -36,13 +35,5 @@ func NewGatewayMux(opts ...runtime.ServeMuxOption) *runtime.ServeMux {
 // NewLoopbackClient returns a client connection to this process's own gRPC
 // port, used by the gateway to forward translated REST calls.
 func NewLoopbackClient(grpcPort int) (*grpclib.ClientConn, error) {
-	conn, err := grpclib.NewClient(
-		fmt.Sprintf("localhost:%d", grpcPort),
-		grpclib.WithTransportCredentials(insecure.NewCredentials()),
-		grpclib.WithStatsHandler(otelgrpc.NewClientHandler()),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("grpc: create loopback client: %w", err)
-	}
-	return conn, nil
+	return NewClient(ClientConfig{Target: fmt.Sprintf("localhost:%d", grpcPort)})
 }
