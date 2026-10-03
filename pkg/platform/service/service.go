@@ -17,8 +17,8 @@ import (
 type Name string
 
 const (
-	Auth          Name = "auth"
-	BankAdminUser Name = "bank-admin-user"
+	Auth     Name = "auth"
+	Identity Name = "identity"
 )
 
 // Endpoint is the canonical addressing metadata for a service.
@@ -31,8 +31,8 @@ type Endpoint struct {
 // Registry is the single source of truth for platform services. Add an entry
 // here when a new service joins the platform.
 var Registry = map[Name]Endpoint{
-	Auth:          {Name: Auth, GRPCPort: 50051, HTTPPort: 8081},
-	BankAdminUser: {Name: BankAdminUser, GRPCPort: 50052, HTTPPort: 8082},
+	Auth:     {Name: Auth, GRPCPort: 50051, HTTPPort: 8081},
+	Identity: {Name: Identity, GRPCPort: 50052, HTTPPort: 8082},
 }
 
 // Lookup returns the endpoint registered for name.

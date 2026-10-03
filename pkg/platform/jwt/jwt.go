@@ -35,7 +35,6 @@ type Config struct {
 	RefreshTTL time.Duration
 }
 
-// applyDefaults fills unset fields with sensible defaults.
 func (c Config) applyDefaults() Config {
 	if c.AccessTTL == 0 {
 		c.AccessTTL = 15 * time.Minute

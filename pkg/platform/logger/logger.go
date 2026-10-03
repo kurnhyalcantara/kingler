@@ -28,7 +28,6 @@ type Config struct {
 	Env     string
 }
 
-// applyDefaults fills unset fields with sensible defaults.
 func (c Config) applyDefaults() Config {
 	if c.Level == "" {
 		c.Level = "info"

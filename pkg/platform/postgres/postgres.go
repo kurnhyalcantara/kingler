@@ -24,7 +24,6 @@ type Config struct {
 	MaxConnLifetime time.Duration
 }
 
-// applyDefaults fills unset fields with sensible defaults.
 func (c Config) applyDefaults() Config {
 	if c.MaxConns == 0 {
 		c.MaxConns = 10
@@ -62,5 +61,6 @@ func New(ctx context.Context, cfg Config) (*pgxpool.Pool, error) {
 		pool.Close()
 		return nil, fmt.Errorf("postgres: ping: %w", err)
 	}
+
 	return pool, nil
 }

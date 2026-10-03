@@ -22,7 +22,6 @@ type Config struct {
 	DB       int
 }
 
-// applyDefaults fills unset fields with sensible defaults.
 func (c Config) applyDefaults() Config {
 	if c.Addr == "" {
 		c.Addr = "localhost:6379"

@@ -41,7 +41,6 @@ type Config struct {
 	SampleRatio  float64
 }
 
-// applyDefaults fills unset fields with sensible defaults.
 func (c Config) applyDefaults() Config {
 	if c.OTLPEndpoint == "" {
 		c.OTLPEndpoint = "localhost:4317"
