@@ -32,7 +32,13 @@ type RunnerConfig struct {
 	HTTPAddr string
 	// ShutdownTimeout bounds graceful shutdown. Defaults to 15s.
 	ShutdownTimeout time.Duration
-	// OnShutdown runs after the servers stop, for closing resources such as
+	// Workers are long-running background tasks (e.g. outbox.Relay.Run, a
+	// Kafka consume loop) started alongside the servers. Each receives a
+	// context that is cancelled on shutdown and must return promptly then; a
+	// worker returning a non-nil error triggers shutdown of everything else.
+	// Returning nil before shutdown simply ends that worker.
+	Workers []func(context.Context) error
+	// OnShutdown runs after the servers and workers stop, for closing resources such as
 	// Clients, telemetry, or database pools. Errors are joined and returned
 	// by Run. Hooks run in the given order.
 	OnShutdown []func(context.Context) error
@@ -97,6 +103,15 @@ func Run(ctx context.Context, cfg RunnerConfig) error {
 			cfg.Logger.Info("gateway listening", "addr", cfg.HTTPAddr)
 			if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				return fmt.Errorf("grpc: gateway serve: %w", err)
+			}
+			return nil
+		})
+	}
+
+	for i, worker := range cfg.Workers {
+		g.Go(func() error {
+			if err := worker(gctx); err != nil && !errors.Is(err, context.Canceled) {
+				return fmt.Errorf("grpc: worker %d: %w", i, err)
 			}
 			return nil
 		})

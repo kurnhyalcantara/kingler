@@ -2,6 +2,7 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"sync/atomic"
@@ -93,5 +94,71 @@ func TestRunRequiresGatewayAddr(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("expected error when GatewayHandler is set without HTTPAddr")
+	}
+}
+
+func TestRunWorkersStopOnCancel(t *testing.T) {
+	srv, _ := NewServer()
+	started := make(chan struct{})
+	var stopped atomic.Bool
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- Run(ctx, RunnerConfig{
+			GRPCServer: srv,
+			GRPCAddr:   freeAddr(t),
+			Workers: []func(context.Context) error{
+				func(ctx context.Context) error {
+					close(started)
+					<-ctx.Done()
+					stopped.Store(true)
+					return ctx.Err() // context.Canceled is not reported
+				},
+			},
+		})
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not start")
+	}
+	cancel()
+	select {
+	case err := <-runErr:
+		if err != nil {
+			t.Fatalf("Run returned error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after context cancel")
+	}
+	if !stopped.Load() {
+		t.Fatal("worker did not observe cancellation")
+	}
+}
+
+func TestRunWorkerErrorShutsDown(t *testing.T) {
+	srv, _ := NewServer()
+	boom := errors.New("boom")
+
+	runErr := make(chan error, 1)
+	go func() {
+		runErr <- Run(context.Background(), RunnerConfig{
+			GRPCServer: srv,
+			GRPCAddr:   freeAddr(t),
+			Workers: []func(context.Context) error{
+				func(context.Context) error { return boom },
+			},
+		})
+	}()
+
+	select {
+	case err := <-runErr:
+		if !errors.Is(err, boom) {
+			t.Fatalf("Run error = %v, want %v", err, boom)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after worker failure")
 	}
 }

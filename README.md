@@ -21,6 +21,9 @@ Everything lives under a single top-level `pkg/` folder.
 | `pkg/platform/logger` | Structured slog logger with OTel trace correlation |
 | `pkg/platform/telemetry` | OpenTelemetry tracing + Prometheus metrics |
 | `pkg/platform/grpc` | gRPC server, grpc-gateway mux, outbound clients & registry, service runner |
+| `pkg/platform/kafka` | Kafka client (franz-go, OTel-instrumented) and at-least-once consume loop |
+| `pkg/platform/outbox` | Transactional outbox: `Insert` in your tx, `Relay` publishes to Kafka |
+| `pkg/platform/inbox` | Idempotent consumers via a `processed_events` table |
 | `pkg/platform/service` | Canonical catalog of platform service names and standard ports |
 | `pkg/platform/validator` | Struct validation (go-playground/validator) |
 | `pkg/apperror` | Transport-agnostic application error model |
@@ -146,6 +149,72 @@ err = kgrpc.Run(context.Background(), kgrpc.RunnerConfig{
 })
 ```
 
+### Kafka events: outbox + inbox
+
+Never produce domain events directly after a DB commit (dual write). Write them
+to the `outbox` table **in the same transaction**, and let the relay publish
+them. Delivery is at-least-once, so consumers de-duplicate with `inbox`.
+
+Apply `outbox.Schema` (producer side) and `inbox.Schema` (consumer side) through
+your service's migration tool; kingler never runs migrations.
+
+```go
+import (
+    "github.com/jackc/pgx/v5"
+    "github.com/twmb/franz-go/pkg/kgo"
+
+    "github.com/kurnhyalcantara/kingler/pkg/platform/inbox"
+    "github.com/kurnhyalcantara/kingler/pkg/platform/kafka"
+    "github.com/kurnhyalcantara/kingler/pkg/platform/outbox"
+)
+
+// Producer side: business write + event, atomically.
+err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+    if _, err := tx.Exec(ctx, `INSERT INTO orders ...`); err != nil {
+        return err
+    }
+    return outbox.Insert(ctx, tx, outbox.Event{
+        Topic: "order.created", Key: order.ID, Payload: payload,
+    })
+})
+
+// Relay: one active leader per database (advisory lock), others stand by.
+kc, err := kafka.New(ctx, kafka.Config{Brokers: cfg.Kafka.Brokers, ClientID: "orders"})
+relay, err := outbox.NewRelay(outbox.RelayConfig{Pool: pool, Client: kc})
+
+// Consumer side: commit offsets only after handling; skip duplicates.
+cc, err := kafka.NewConsumer(ctx, kafka.ConsumerConfig{
+    Kafka: kafka.Config{Brokers: cfg.Kafka.Brokers}, Group: "billing", Topics: []string{"order.created"},
+})
+consume := func(ctx context.Context) error {
+    return kafka.Consume(ctx, cc, kafka.ConsumeConfig{
+        Handler: func(ctx context.Context, rec *kgo.Record) error {
+            id, err := inbox.EventID(rec)
+            if err != nil {
+                return err
+            }
+            _, err = inbox.Process(ctx, pool, "billing.order-created", id, func(tx pgx.Tx) error {
+                _, err := tx.Exec(ctx, `INSERT INTO invoices ...`)
+                return err
+            })
+            return err
+        },
+    })
+}
+
+// Both run as workers with the server's lifecycle.
+err = kgrpc.Run(ctx, kgrpc.RunnerConfig{
+    // ...
+    Workers:    []func(context.Context) error{relay.Run, consume},
+    OnShutdown: []func(context.Context) error{kafka.Closer(kc), kafka.Closer(cc), tel.Shutdown},
+})
+```
+
+The trace context flows request → outbox row → Kafka headers → consumer, and the
+relay exports `outbox.published`, `outbox.publish_errors` and
+`outbox.oldest_unsent_age` (alert on the last) through the telemetry `/metrics`
+endpoint.
+
 ## Requirements
 
 - Go 1.26+
@@ -156,6 +225,9 @@ err = kgrpc.Run(context.Background(), kgrpc.RunnerConfig{
 go build ./...      # build all packages
 go test ./...       # run all tests
 go test -race ./... # with the race detector
+
+# outbox/inbox integration tests need PostgreSQL (skipped otherwise)
+KINGLER_TEST_POSTGRES_DSN=postgres://postgres:x@localhost:5432/postgres?sslmode=disable go test ./pkg/platform/outbox/
 go vet ./...        # static checks
 go mod tidy         # tidy dependencies
 ```
