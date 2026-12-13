@@ -3,7 +3,7 @@
 //
 // Configuration is a single Config struct, the source of truth:
 //
-//	tel, err := telemetry.New(ctx, telemetry.Config{
+//	tel, err := telemetry.New(ctx, &telemetry.Config{
 //		Name:         "my-service",
 //		Version:      "v1.2.3",
 //		Env:          "production",
@@ -41,14 +41,13 @@ type Config struct {
 	SampleRatio  float64
 }
 
-func (c Config) applyDefaults() Config {
+func (c *Config) applyDefaults() {
 	if c.OTLPEndpoint == "" {
 		c.OTLPEndpoint = "localhost:4317"
 	}
 	if c.SampleRatio == 0 {
 		c.SampleRatio = 1.0
 	}
-	return c
 }
 
 // Telemetry holds the configured providers and the Prometheus scrape handler.
@@ -63,8 +62,8 @@ type Telemetry struct {
 // New configures global OTel tracer/meter providers and W3C propagation.
 // Traces are exported over OTLP/gRPC only when cfg.Enabled is true; metrics
 // are always available via the Prometheus handler.
-func New(ctx context.Context, cfg Config) (*Telemetry, error) {
-	cfg = cfg.applyDefaults()
+func New(ctx context.Context, cfg *Config) (*Telemetry, error) {
+	cfg.applyDefaults()
 
 	res, err := resource.Merge(resource.Default(), resource.NewWithAttributes(
 		semconv.SchemaURL,

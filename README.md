@@ -1,5 +1,7 @@
 # kingler
 
+**English** | [Bahasa Indonesia](README_ID.md)
+
 A centralized Go module providing the shared platform initializers and
 cross-cutting utilities used by all backend microservices (the `temtem`
 microservice template is the reference consumer). This is a **library** — not a
@@ -24,20 +26,26 @@ Everything lives under a single top-level `pkg/` folder.
 | `pkg/platform/kafka` | Kafka client (franz-go, OTel-instrumented) and at-least-once consume loop |
 | `pkg/platform/outbox` | Transactional outbox: `Insert` in your tx, `Relay` publishes to Kafka |
 | `pkg/platform/inbox` | Idempotent consumers via a `processed_events` table |
-| `pkg/platform/service` | Canonical catalog of platform service names and standard ports |
 | `pkg/platform/validator` | Struct validation (go-playground/validator) |
-| `pkg/apperror` | Transport-agnostic application error model |
+| `pkg/apperror` | Transport-agnostic application error model, with optional business code (`WithBiz`) and client data (`WithData`) |
+| `pkg/errcatalog` | Resolves a business code to a user-facing title/description (`Catalog`; in-memory `Static`, database-backed `NewSQL`) |
 | `pkg/ctxutil` | Typed request-scoped context values (identity, request id) |
 | `pkg/pagination` | Limit/offset normalization for list endpoints |
 | `pkg/constants` | Shared header names and auth scheme constants |
 | `pkg/middleware` | gRPC unary interceptors + gateway options |
 
-## Configuration: defaults + functional options
+## Configuration: defaults + a single Config struct
 
-Platform initializers ship sensible defaults that the **consumer overrides via
-functional options**. kingler does not load configuration itself — each service
-keeps its own config loading and passes plain values in. This keeps the module
-free of any single service's config shape.
+Platform initializers take **one `Config` struct** per package. Zero-valued
+fields fall back to sensible defaults, so the **consumer only sets what it needs
+to override**. kingler does not load configuration itself — each service keeps
+its own config loading and passes plain values in. This keeps the module free of
+any single service's config shape.
+
+Most initializers (`postgres`, `redis`, `logger`, `telemetry`) take a
+`*Config`: defaults are filled in on the struct you pass, and passing `nil`
+panics. `jwt.NewTokenManager`, `kafka.New` and `outbox.NewRelay` still take
+a `Config` by value.
 
 ```go
 import (
@@ -48,38 +56,42 @@ import (
     "github.com/kurnhyalcantara/kingler/pkg/platform/telemetry"
 )
 
-// Postgres — WithDSN is required.
-pool, err := postgres.New(ctx,
-    postgres.WithDSN(cfg.Postgres.DSN()),
-    postgres.WithMaxConns(20), // override the default of 10
-)
+// Postgres — DSN is required.
+pool, err := postgres.New(ctx, &postgres.Config{
+    DSN:      cfg.Postgres.DSN(),
+    MaxConns: 20, // override the default of 10
+})
 
 // Redis
-rdb, err := redis.New(ctx,
-    redis.WithAddr(cfg.Redis.Addr),
-    redis.WithPassword(cfg.Redis.Password),
-)
+rdb, err := redis.New(ctx, &redis.Config{
+    Addr:     cfg.Redis.Addr,
+    Password: cfg.Redis.Password,
+})
 
-// JWT — WithSecret is required.
-tokens := jwt.NewTokenManager(
-    jwt.WithSecret(cfg.JWT.Secret),
-    jwt.WithIssuer("my-service"),
-    jwt.WithAccessTTL(15*time.Minute),
-)
+// JWT — Secret is required.
+tokens := jwt.NewTokenManager(jwt.Config{
+    Secret:    cfg.JWT.Secret,
+    Issuer:    "my-service",
+    AccessTTL: 15 * time.Minute,
+})
 
 // Logger
-log := logger.New(
-    logger.WithLevel("info"),
-    logger.WithFormat("json"),
-    logger.WithService("my-service", "v1.2.3", "production"),
-)
+log := logger.New(&logger.Config{
+    Level:   "info",
+    Format:  "json",
+    Name:    "my-service",
+    Version: "v1.2.3",
+    Env:     "production",
+})
 
 // Telemetry
-tel, err := telemetry.New(ctx,
-    telemetry.WithService("my-service", "v1.2.3", "production"),
-    telemetry.WithEnabled(true),
-    telemetry.WithOTLPEndpoint("localhost:4317"),
-)
+tel, err := telemetry.New(ctx, &telemetry.Config{
+    Name:         "my-service",
+    Version:      "v1.2.3",
+    Env:          "production",
+    Enabled:      true,
+    OTLPEndpoint: "localhost:4317",
+})
 defer tel.Shutdown(ctx)
 ```
 
@@ -102,6 +114,87 @@ srv, health := kgrpc.NewServer(
 mux := kgrpc.NewGatewayMux(middleware.GatewayOptions()...)
 ```
 
+### Business errors: usecase → interceptor → gateway
+
+Usecases return `*apperror.Error` tagged with a business code and the code the
+client app should see. `middleware.AppError()` maps the category to a gRPC code
+and attaches the business code as an `errdetails.ErrorInfo`; the gateway error
+handler reads it back and renders an RFC 7807 problem document (without the
+optional `status` member): `type`, `title`, `detail`, `instance`, plus `code`,
+`code_client`, `trace_id` and any `WithData` fields.
+
+```go
+// usecase: no transport imports needed
+return apperror.Unauthenticated("invalid credentials").
+    WithBiz("ERR-LOGIN-001", clientBack)
+
+// composition root
+catalog, err := errcatalog.NewSQL(&errcatalog.SQLConfig{DB: sqlDB}) // the service's own *sql.DB
+mux := kgrpc.NewGatewayMux(middleware.GatewayOptions(middleware.GatewayConfig{
+    Catalog:        catalog,
+    TypeBaseURL:    "https://auth.bank.com/errors/",
+    HTTPOverride:   map[string]int{"ERR-RATE-001": 429}, // keep a real status for these
+    Mask:           map[string]string{"ERR-ACCT-INACTIVE": "ERR-LOGIN-001"},
+    BadRequestCode: "ERR-REQUEST-003",                   // malformed body rejected by the gateway
+})...)
+```
+
+```json
+{
+  "type": "https://auth.bank.com/errors/ERR-LOGIN-001",
+  "title": "Login gagal",
+  "detail": "Kredensial tidak valid",
+  "instance": "/api/v1/auth/login",
+  "code": "ERR-LOGIN-001",
+  "code_client": "02",
+  "trace_id": "a3f9b2c1..."
+}
+```
+
+- Errors with a business code render with `BusinessStatus` (default `200`).
+  Errors without one are **system errors**: they render `SystemCode` (default
+  `ERR-SYSTEM-001`, with `SystemClientCode`) and keep the HTTP status derived
+  from the gRPC code, so 5xx stays 5xx. `code_client` defaults to the code.
+- `trace_id` is the active OpenTelemetry trace id, else the `x-request-id`
+  header; it is omitted when neither exists.
+- Register REST handlers over a **gRPC connection** (`RegisterXxxHandler(ctx,
+  mux, conn)`, e.g. `NewLoopbackClient`), not `RegisterXxxHandlerServer`:
+  the in-process variant skips the interceptor chain, so `AppError` would not run.
+- Put `AppError()` last (innermost) in the chain so `Logging` still sees the
+  original error.
+- `Mask` hides the original code from clients; log it before it is masked.
+
+#### Error catalog from the database
+
+`errcatalog.NewSQL` resolves title/description from the service's own database
+through an already-connected `*sql.DB` (for a pgx pool, `stdlib.OpenDBFromPool`).
+Table names are a convention shared by every service and feature:
+
+1. `error_feature`, by `rc` **and** `type` (the feature; the gateway passes the
+   gRPC full method, or whatever `GatewayConfig.FeatureType` maps it to);
+2. otherwise `error_general`, by `rc` only;
+3. otherwise a default message, so lookup never fails.
+
+```sql
+CREATE TABLE error_general (
+    rc          VARCHAR(64)  PRIMARY KEY,
+    title       VARCHAR(255) NOT NULL,
+    description TEXT         NOT NULL
+);
+
+CREATE TABLE error_feature (
+    rc          VARCHAR(64)  NOT NULL,
+    type        VARCHAR(255) NOT NULL,
+    title       VARCHAR(255) NOT NULL,
+    description TEXT         NOT NULL,
+    PRIMARY KEY (rc, type)
+);
+```
+
+Results (including "not found") are cached in memory for `CacheTTL` (default
+10 minutes, negative disables); a failing query is logged, treated as "not
+found" for that step, and never cached. Use `PlaceholderQuestion` for MySQL.
+
 ### Outbound clients + service runner
 
 Dial other services with `NewClient` (insecure by default, optional TLS), or
@@ -109,28 +202,23 @@ manage a set of named connections with a `Clients` registry. `Run` owns the
 listeners and graceful shutdown so the composition root stays small — register
 your services on the server, then hand it to the runner.
 
-Service names and ports come from the shared `pkg/platform/service` catalog —
-the single source of truth both sides import, so a service's bind port and every
-caller's dial port cannot drift apart. Only the host is environment-specific and
-supplied by the consumer.
+Addresses and ports are plain values supplied by the consumer from its own
+configuration.
 
 ```go
 import (
     "context"
 
     kgrpc "github.com/kurnhyalcantara/kingler/pkg/platform/grpc"
-    "github.com/kurnhyalcantara/kingler/pkg/platform/service"
 )
 
-auth := service.Registry[service.Auth]
-
-// Connect to other services. Host is per-environment; port is from the catalog.
+// Connect to other services. Targets are per-environment.
 // Connections dial lazily.
 clients, err := kgrpc.NewClients(kgrpc.ClientsConfig{
-    string(service.Auth): {Target: auth.GRPCTarget(cfg.AuthHost)}, // insecure (trusted mesh)
-    // string(service.Orders): {Target: ..., TLS: tlsConf},        // TLS across networks
+    "auth": {Target: cfg.AuthTarget}, // insecure (trusted mesh)
+    // "orders": {Target: ..., TLS: tlsConf},        // TLS across networks
 })
-// authConn := clients.Get(string(service.Auth))
+// authConn := clients.Get("auth")
 
 srv, _ := kgrpc.NewServer(/* interceptors */)
 // pb.RegisterMyServiceServer(srv, impl)
@@ -139,9 +227,9 @@ srv, _ := kgrpc.NewServer(/* interceptors */)
 // release resources via OnShutdown. Blocks until the process is stopped.
 err = kgrpc.Run(context.Background(), kgrpc.RunnerConfig{
     GRPCServer:     srv,
-    GRPCAddr:       auth.GRPCListenAddr(), // ":50051" from the catalog
+    GRPCAddr:       ":50051",
     GatewayHandler: mux,
-    HTTPAddr:       auth.HTTPListenAddr(), // ":8081" from the catalog
+    HTTPAddr:       ":8081",
     OnShutdown: []func(context.Context) error{
         clients.Close,
         tel.Shutdown,

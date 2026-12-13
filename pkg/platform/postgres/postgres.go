@@ -2,7 +2,7 @@
 //
 // Configuration is a single Config struct, the source of truth:
 //
-//	pool, err := postgres.New(ctx, postgres.Config{
+//	pool, err := postgres.New(ctx, &postgres.Config{
 //		DSN:      cfg.DSN(),
 //		MaxConns: 20,
 //	})
@@ -24,7 +24,7 @@ type Config struct {
 	MaxConnLifetime time.Duration
 }
 
-func (c Config) applyDefaults() Config {
+func (c *Config) applyDefaults() {
 	if c.MaxConns == 0 {
 		c.MaxConns = 10
 	}
@@ -34,13 +34,12 @@ func (c Config) applyDefaults() Config {
 	if c.MaxConnLifetime == 0 {
 		c.MaxConnLifetime = time.Hour
 	}
-	return c
 }
 
 // New creates a pgx connection pool from cfg and verifies connectivity.
 // cfg.DSN is required.
-func New(ctx context.Context, cfg Config) (*pgxpool.Pool, error) {
-	cfg = cfg.applyDefaults()
+func New(ctx context.Context, cfg *Config) (*pgxpool.Pool, error) {
+	cfg.applyDefaults()
 	if cfg.DSN == "" {
 		return nil, fmt.Errorf("postgres: DSN is required")
 	}
