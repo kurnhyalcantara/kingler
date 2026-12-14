@@ -2,7 +2,7 @@
 //
 // Configuration is a single Config struct, the source of truth:
 //
-//	log := logger.New(logger.Config{
+//	log := logger.New(&logger.Config{
 //		Level:   "info",
 //		Format:  "json",
 //		Name:    "my-service",
@@ -28,19 +28,18 @@ type Config struct {
 	Env     string
 }
 
-func (c Config) applyDefaults() Config {
+func (c *Config) applyDefaults() {
 	if c.Level == "" {
 		c.Level = "info"
 	}
 	if c.Format == "" {
 		c.Format = "json"
 	}
-	return c
 }
 
 // New builds a slog.Logger from cfg and sets it as the default logger.
-func New(cfg Config) *slog.Logger {
-	cfg = cfg.applyDefaults()
+func New(cfg *Config) *slog.Logger {
+	cfg.applyDefaults()
 
 	level := parseLevel(cfg.Level)
 

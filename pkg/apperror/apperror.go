@@ -18,10 +18,19 @@ const (
 	CodeInternal         Code = "INTERNAL"
 )
 
+// Error is an application error. Code is the coarse category that selects
+// the gRPC/HTTP status class. BizCode, ClientCode and Data are optional and
+// carry the business-level error contract: a stable machine code (e.g.
+// "ERR-LOGIN-001"), the code shown to the client app, and extra
+// client-visible fields. Human-readable title/description for a BizCode are
+// resolved at the edge from an errcatalog.Catalog, never stored here.
 type Error struct {
-	Code    Code
-	Message string
-	cause   error
+	Code       Code
+	Message    string
+	BizCode    string
+	ClientCode string
+	Data       map[string]string
+	cause      error
 }
 
 func (e *Error) Error() string {
@@ -32,6 +41,24 @@ func (e *Error) Error() string {
 }
 
 func (e *Error) Unwrap() error { return e.cause }
+
+// WithBiz returns a copy of e tagged with a business code and the code the
+// client app should see. The receiver is not modified, so shared error
+// values are safe to tag per call site.
+func (e *Error) WithBiz(bizCode, clientCode string) *Error {
+	c := *e
+	c.BizCode, c.ClientCode = bizCode, clientCode
+	return &c
+}
+
+// WithData returns a copy of e carrying extra client-visible fields (for
+// example lockout_type), rendered under "data" in the error body. Keys
+// "code_client" and "feature" are reserved and ignored when rendering.
+func (e *Error) WithData(data map[string]string) *Error {
+	c := *e
+	c.Data = data
+	return &c
+}
 
 func New(code Code, message string) *Error {
 	return &Error{Code: code, Message: message}

@@ -2,7 +2,7 @@
 //
 // Configuration is a single Config struct, the source of truth:
 //
-//	client, err := redis.New(ctx, redis.Config{
+//	client, err := redis.New(ctx, &redis.Config{
 //		Addr:     cfg.Addr,
 //		Password: cfg.Password,
 //	})
@@ -22,16 +22,15 @@ type Config struct {
 	DB       int
 }
 
-func (c Config) applyDefaults() Config {
+func (c *Config) applyDefaults() {
 	if c.Addr == "" {
 		c.Addr = "localhost:6379"
 	}
-	return c
 }
 
 // New creates a Redis client from cfg and verifies connectivity.
-func New(ctx context.Context, cfg Config) (*redis.Client, error) {
-	cfg = cfg.applyDefaults()
+func New(ctx context.Context, cfg *Config) (*redis.Client, error) {
+	cfg.applyDefaults()
 
 	client := redis.NewClient(&redis.Options{
 		Addr:     cfg.Addr,
