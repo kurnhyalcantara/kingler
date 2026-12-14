@@ -52,8 +52,8 @@ func (e *Error) WithBiz(bizCode, clientCode string) *Error {
 }
 
 // WithData returns a copy of e carrying extra client-visible fields (for
-// example lockout_type). Keys "code" and "code_client" are reserved and
-// ignored when rendering.
+// example lockout_type), rendered under "data" in the error body. Keys
+// "code_client" and "feature" are reserved and ignored when rendering.
 func (e *Error) WithData(data map[string]string) *Error {
 	c := *e
 	c.Data = data

@@ -173,17 +173,34 @@ func TestGatewayTraceIDFromRequestIDHeader(t *testing.T) {
 	}
 }
 
-func TestGatewayRendersExtraDataButNotReservedKeys(t *testing.T) {
+func TestGatewayRendersExtraDataUnderData(t *testing.T) {
 	err := run(t, apperror.New(apperror.CodePermissionDenied, "x").
 		WithBiz("ERR-LOGIN-001", "02").
 		WithData(map[string]string{"lockout_type": "PERMANENT", "code": "spoof", "title": "spoof", MetaClientCode: "spoof"}))
 	_, body := render(t, GatewayConfig{Catalog: testCatalog()}, err)
 
-	if body["lockout_type"] != "PERMANENT" {
-		t.Fatalf("extra data missing: %v", body)
+	data, _ := body["data"].(map[string]any)
+	if data["lockout_type"] != "PERMANENT" {
+		t.Fatalf("extra data missing from data: %v", body)
+	}
+	if _, top := body["lockout_type"]; top {
+		t.Fatalf("extra data must not be rendered at the top level: %v", body)
+	}
+	if _, has := data[MetaClientCode]; has {
+		t.Fatalf("code_client must not be repeated in data: %v", data)
+	}
+	if _, has := data[MetaFeature]; has {
+		t.Fatalf("feature must not be rendered: %v", data)
 	}
 	if body["code"] != "ERR-LOGIN-001" || body["code_client"] != "02" || body["title"] != "Login gagal" {
-		t.Fatalf("reserved keys were overridden: %v", body)
+		t.Fatalf("top-level fields were overridden: %v", body)
+	}
+}
+
+func TestGatewayOmitsDataWithoutExtraFields(t *testing.T) {
+	_, body := render(t, GatewayConfig{Catalog: testCatalog()}, run(t, apperror.Unauthenticated("x").WithBiz("ERR-LOGIN-001", "02")))
+	if _, has := body["data"]; has {
+		t.Fatalf("data must be omitted when the error has no extra fields: %v", body)
 	}
 }
 

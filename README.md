@@ -28,7 +28,7 @@ Everything lives under a single top-level `pkg/` folder.
 | `pkg/platform/inbox` | Idempotent consumers via a `processed_events` table |
 | `pkg/platform/validator` | Struct validation (go-playground/validator) |
 | `pkg/apperror` | Transport-agnostic application error model, with optional business code (`WithBiz`) and client data (`WithData`) |
-| `pkg/errcatalog` | Resolves a business code to a user-facing title/description (`Catalog`; in-memory `Static`, database-backed `NewSQL`) |
+| `pkg/errcatalog` | Resolves a response code (business error code or the success code `00`) to a user-facing title/description (`Catalog`; in-memory `Static`, database-backed `NewSQL`) |
 | `pkg/ctxutil` | Typed request-scoped context values (identity, request id) |
 | `pkg/pagination` | Limit/offset normalization for list endpoints |
 | `pkg/constants` | Shared header names and auth scheme constants |
@@ -121,7 +121,8 @@ client app should see. `middleware.AppError()` maps the category to a gRPC code
 and attaches the business code as an `errdetails.ErrorInfo`; the gateway error
 handler reads it back and renders an RFC 7807 problem document (without the
 optional `status` member): `type`, `title`, `detail`, `instance`, plus `code`,
-`code_client`, `trace_id` and any `WithData` fields.
+`code_client`, `trace_id`, and the `WithData` fields under `data` (omitted when
+there are none).
 
 ```go
 // usecase: no transport imports needed
@@ -147,7 +148,8 @@ mux := kgrpc.NewGatewayMux(middleware.GatewayOptions(middleware.GatewayConfig{
   "instance": "/api/v1/auth/login",
   "code": "ERR-LOGIN-001",
   "code_client": "02",
-  "trace_id": "a3f9b2c1..."
+  "trace_id": "a3f9b2c1...",
+  "data": { "lockout_type": "TEMPORARY" }
 }
 ```
 
@@ -164,25 +166,85 @@ mux := kgrpc.NewGatewayMux(middleware.GatewayOptions(middleware.GatewayConfig{
   original error.
 - `Mask` hides the original code from clients; log it before it is masked.
 
-#### Error catalog from the database
+### Errors from other services
+
+Install `middleware.ClientAppError()` on connections to other services. It
+turns every error of an outbound call into an `*apperror.Error`
+(`middleware.UpstreamError` does the same for a single error):
+
+- an upstream **business error** keeps its business code, client code and
+  `WithData` fields, and its category follows the gRPC code;
+- anything else (`Unavailable`, `DeadlineExceeded`, an upstream system error)
+  becomes `apperror.Internal`, with the original error kept as the cause for
+  logs.
+
+```go
+authConn, err := kgrpc.NewClient(kgrpc.ClientConfig{
+    Target:      cfg.AuthTarget,
+    DialOptions: []grpc.DialOption{grpc.WithChainUnaryInterceptor(middleware.ClientAppError())},
+})
+
+// outbound adapter
+resp, err := c.api.GetSessionContext(ctx, req)
+if err != nil {
+    if appErr, ok := errors.AsType[*apperror.Error](err); ok && appErr.BizCode == "ERR-SESSION-002" {
+        return nil, domain.ErrSessionExpired // map to a code of your own...
+    }
+    return nil, err // ...or forward the upstream code to your clients as is
+}
+```
+
+- Returning the converted error forwards the upstream code on purpose; map
+  codes your clients should not see. Either way your own `AppError` re-scopes
+  the catalog lookup to your RPC, not the upstream's.
+- Never install it on the gateway's loopback connection (`NewLoopbackClient`):
+  the gateway needs the raw status.
+- Only the error path is covered. Success carries no response code over gRPC:
+  `err == nil` means success.
+
+### Success envelope
+
+The same `GatewayOptions` wrap every successful REST response. The RPC
+response message goes under `data` (`{}` for an empty message such as
+`google.protobuf.Empty`), and `title`/`detail` come from the catalog for the
+success code, scoped to the RPC's feature like error lookups:
+
+```json
+{
+  "code": "00",
+  "code_client": "00",
+  "title": "Berhasil",
+  "detail": "Permintaan berhasil diproses.",
+  "data": { "access_token": "eyJ...", "expires_in": "900" }
+}
+```
+
+- `SuccessCode` (default `00`) and `SuccessClientCode` (default: the same as
+  `SuccessCode`) set the codes. Without a catalog, `title` is the code and
+  `detail` is empty.
+- Proto response messages hold only the payload; they do not carry `code` or
+  `code_client`. gRPC callers receive the bare message.
+- Server-streaming routes get one envelope per message.
+
+#### Response code catalog from the database
 
 `errcatalog.NewSQL` resolves title/description from the service's own database
 through an already-connected `*sql.DB` (for a pgx pool, `stdlib.OpenDBFromPool`).
 Table names are a convention shared by every service and feature:
 
-1. `error_feature`, by `rc` **and** `type` (the feature; the gateway passes the
+1. `rc_feature`, by `rc` **and** `type` (the feature; the gateway passes the
    gRPC full method, or whatever `GatewayConfig.FeatureType` maps it to);
-2. otherwise `error_general`, by `rc` only;
+2. otherwise `rc_general`, by `rc` only (put the success code `00` here);
 3. otherwise a default message, so lookup never fails.
 
 ```sql
-CREATE TABLE error_general (
+CREATE TABLE rc_general (
     rc          VARCHAR(64)  PRIMARY KEY,
     title       VARCHAR(255) NOT NULL,
     description TEXT         NOT NULL
 );
 
-CREATE TABLE error_feature (
+CREATE TABLE rc_feature (
     rc          VARCHAR(64)  NOT NULL,
     type        VARCHAR(255) NOT NULL,
     title       VARCHAR(255) NOT NULL,

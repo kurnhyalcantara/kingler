@@ -28,7 +28,7 @@ Semuanya berada di satu folder `pkg/` tingkat atas.
 | `pkg/platform/inbox` | Consumer idempoten lewat tabel `processed_events` |
 | `pkg/platform/validator` | Validasi struct (go-playground/validator) |
 | `pkg/apperror` | Model error aplikasi yang netral terhadap transport, dengan business code opsional (`WithBiz`) dan data untuk klien (`WithData`) |
-| `pkg/errcatalog` | Menerjemahkan business code menjadi judul/deskripsi untuk pengguna (`Catalog`; `Static` di memori, `NewSQL` berbasis database) |
+| `pkg/errcatalog` | Menerjemahkan kode respons (business error code atau kode sukses `00`) menjadi judul/deskripsi untuk pengguna (`Catalog`; `Static` di memori, `NewSQL` berbasis database) |
 | `pkg/ctxutil` | Nilai context bertipe yang terikat request (identitas, request id) |
 | `pkg/pagination` | Normalisasi limit/offset untuk endpoint list |
 | `pkg/constants` | Nama header dan konstanta skema autentikasi bersama |
@@ -122,7 +122,8 @@ harus dilihat aplikasi klien. `middleware.AppError()` memetakan kategorinya ke
 kode gRPC dan melampirkan business code sebagai `errdetails.ErrorInfo`; error
 handler gateway membacanya kembali lalu merender dokumen problem RFC 7807 (tanpa
 member opsional `status`): `type`, `title`, `detail`, `instance`, ditambah
-`code`, `code_client`, `trace_id`, dan field `WithData` apa pun.
+`code`, `code_client`, `trace_id`, dan field `WithData` di dalam `data`
+(dihilangkan bila tidak ada).
 
 ```go
 // usecase: tidak perlu import transport
@@ -148,7 +149,8 @@ mux := kgrpc.NewGatewayMux(middleware.GatewayOptions(middleware.GatewayConfig{
   "instance": "/api/v1/auth/login",
   "code": "ERR-LOGIN-001",
   "code_client": "02",
-  "trace_id": "a3f9b2c1..."
+  "trace_id": "a3f9b2c1...",
+  "data": { "lockout_type": "TEMPORARY" }
 }
 ```
 
@@ -166,26 +168,85 @@ mux := kgrpc.NewGatewayMux(middleware.GatewayOptions(middleware.GatewayConfig{
   melihat error aslinya.
 - `Mask` menyembunyikan kode asli dari klien; catat ke log sebelum di-mask.
 
-#### Katalog error dari database
+### Error dari service lain
+
+Pasang `middleware.ClientAppError()` pada koneksi ke service lain. Interceptor
+ini mengubah setiap error dari panggilan keluar menjadi `*apperror.Error`
+(`middleware.UpstreamError` melakukan hal yang sama untuk satu error):
+
+- **error bisnis** dari upstream mempertahankan business code, client code, dan
+  field `WithData`-nya, dengan kategori mengikuti kode gRPC;
+- selain itu (`Unavailable`, `DeadlineExceeded`, error sistem upstream) menjadi
+  `apperror.Internal`, dengan error aslinya disimpan sebagai cause untuk log.
+
+```go
+authConn, err := kgrpc.NewClient(kgrpc.ClientConfig{
+    Target:      cfg.AuthTarget,
+    DialOptions: []grpc.DialOption{grpc.WithChainUnaryInterceptor(middleware.ClientAppError())},
+})
+
+// adapter outbound
+resp, err := c.api.GetSessionContext(ctx, req)
+if err != nil {
+    if appErr, ok := errors.AsType[*apperror.Error](err); ok && appErr.BizCode == "ERR-SESSION-002" {
+        return nil, domain.ErrSessionExpired // petakan ke kode milikmu sendiri...
+    }
+    return nil, err // ...atau teruskan kode upstream apa adanya ke klienmu
+}
+```
+
+- Mengembalikan error hasil konversi berarti kode upstream sengaja diteruskan;
+  petakan kode yang tidak boleh dilihat klienmu. Dalam kedua kasus, `AppError`
+  milik service-mu mengganti cakupan lookup katalog ke RPC-mu, bukan RPC upstream.
+- Jangan pasang pada koneksi loopback gateway (`NewLoopbackClient`): gateway
+  butuh status mentah.
+- Hanya jalur error yang ditangani. Sukses tidak membawa response code lewat
+  gRPC: `err == nil` berarti sukses.
+
+### Envelope sukses
+
+`GatewayOptions` yang sama membungkus setiap respons REST yang sukses. Pesan
+respons RPC ditaruh di `data` (`{}` untuk pesan kosong seperti
+`google.protobuf.Empty`), dan `title`/`detail` diambil dari katalog untuk kode
+sukses, dengan cakupan fitur yang sama seperti pencarian error:
+
+```json
+{
+  "code": "00",
+  "code_client": "00",
+  "title": "Berhasil",
+  "detail": "Permintaan berhasil diproses.",
+  "data": { "access_token": "eyJ...", "expires_in": "900" }
+}
+```
+
+- `SuccessCode` (default `00`) dan `SuccessClientCode` (default: sama dengan
+  `SuccessCode`) menentukan kodenya. Tanpa katalog, `title` berisi kode dan
+  `detail` kosong.
+- Pesan respons proto hanya berisi payload; tidak membawa `code` maupun
+  `code_client`. Pemanggil gRPC menerima pesan apa adanya.
+- Route server-streaming mendapat satu envelope per pesan.
+
+#### Katalog kode respons dari database
 
 `errcatalog.NewSQL` mencari judul/deskripsi dari database milik service sendiri
 lewat `*sql.DB` yang sudah terhubung (untuk pgx pool, gunakan
 `stdlib.OpenDBFromPool`). Nama tabel adalah konvensi yang dipakai bersama oleh
 setiap service dan fitur:
 
-1. `error_feature`, berdasarkan `rc` **dan** `type` (fiturnya; gateway
+1. `rc_feature`, berdasarkan `rc` **dan** `type` (fiturnya; gateway
    mengirimkan full method gRPC, atau hasil pemetaan `GatewayConfig.FeatureType`);
-2. jika tidak ada, `error_general`, berdasarkan `rc` saja;
+2. jika tidak ada, `rc_general`, berdasarkan `rc` saja (kode sukses `00` ditaruh di sini);
 3. jika tidak ada, pesan default, sehingga pencarian tidak pernah gagal.
 
 ```sql
-CREATE TABLE error_general (
+CREATE TABLE rc_general (
     rc          VARCHAR(64)  PRIMARY KEY,
     title       VARCHAR(255) NOT NULL,
     description TEXT         NOT NULL
 );
 
-CREATE TABLE error_feature (
+CREATE TABLE rc_feature (
     rc          VARCHAR(64)  NOT NULL,
     type        VARCHAR(255) NOT NULL,
     title       VARCHAR(255) NOT NULL,

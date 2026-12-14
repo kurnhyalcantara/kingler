@@ -1,12 +1,13 @@
-// Package errcatalog resolves business error codes to the human-readable
-// title and description shown to end users. It is transport-agnostic and
+// Package errcatalog resolves response codes (business error codes and the
+// success code "00") to the human-readable title and description shown to
+// end users. It is transport-agnostic and
 // free of infrastructure: Static serves a fixed in-memory catalog, and
 // consumers may implement Catalog over a database or cache.
 package errcatalog
 
 import "context"
 
-// Message is the user-facing text for a business error code.
+// Message is the user-facing text for a response code.
 type Message struct {
 	Title string
 	Desc  string

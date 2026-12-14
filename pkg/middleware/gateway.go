@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/kurnhyalcantara/kingler/pkg/constants"
 	"github.com/kurnhyalcantara/kingler/pkg/errcatalog"
@@ -22,17 +23,28 @@ const (
 	// none (unexpected failures, infrastructure errors, plain gRPC statuses).
 	DefaultSystemCode = "ERR-SYSTEM-001"
 
+	// DefaultSuccessCode is the code and code_client rendered on success.
+	DefaultSuccessCode = "00"
+
 	// ProblemContentType is the media type of error bodies (RFC 7807).
 	ProblemContentType = "application/problem+json"
 )
 
-// GatewayConfig tunes how the gateway renders errors. The zero value is
-// valid. Every error is rendered as an RFC 7807 problem document, without the
+// GatewayConfig tunes how the gateway renders responses. The zero value is
+// valid.
+//
+// Every successful response is wrapped in an envelope: code, code_client,
+// title and detail at the top level, and the RPC response message under
+// "data" ({} for an empty message).
+//
+// Every error is rendered as an RFC 7807 problem document, without the
 // optional "status" member: type, title, detail, instance, plus code,
-// code_client, trace_id and any extra data of the error.
+// code_client, trace_id, and the extra data of the error under "data"
+// (omitted when there is none).
 type GatewayConfig struct {
-	// Catalog resolves title/detail for a code. Without one, title is the
-	// code and detail is the error message.
+	// Catalog resolves title/detail for a code, the success code included.
+	// Without one, title is the code and detail is the error message (empty
+	// on success).
 	Catalog errcatalog.Catalog
 	// FeatureType maps the gRPC full method name to the catalog "type" used
 	// for feature-scoped messages. Defaults to the full method name.
@@ -62,6 +74,12 @@ type GatewayConfig struct {
 	// SystemClientCode is the code_client for system errors. Empty means the
 	// same as the code.
 	SystemClientCode string
+	// SuccessCode is the code rendered on success. Defaults to
+	// DefaultSuccessCode.
+	SuccessCode string
+	// SuccessClientCode is the code_client rendered on success. Empty means
+	// the same as SuccessCode.
+	SuccessClientCode string
 }
 
 func (c GatewayConfig) withDefaults() GatewayConfig {
@@ -71,28 +89,74 @@ func (c GatewayConfig) withDefaults() GatewayConfig {
 	if c.SystemCode == "" {
 		c.SystemCode = DefaultSystemCode
 	}
+	if c.SuccessCode == "" {
+		c.SuccessCode = DefaultSuccessCode
+	}
+	if c.SuccessClientCode == "" {
+		c.SuccessClientCode = c.SuccessCode
+	}
 	if c.FeatureType == nil {
 		c.FeatureType = func(method string) string { return method }
 	}
 	return c
 }
 
-// GatewayOptions returns the ServeMux options shared by all features:
-// RFC 7807 error rendering, snake_case JSON field names, and propagation of
-// the authorization and x-request-id headers into gRPC metadata. Call it
-// with no argument for the default configuration.
+// GatewayOptions returns the ServeMux options shared by all features: the
+// success envelope, RFC 7807 error rendering, snake_case JSON field names,
+// and propagation of the authorization and x-request-id headers into gRPC
+// metadata. Call it with no argument for the default configuration.
 func GatewayOptions(cfgs ...GatewayConfig) []runtime.ServeMuxOption {
 	var cfg GatewayConfig
 	if len(cfgs) > 0 {
 		cfg = cfgs[0]
 	}
+	cfg = cfg.withDefaults()
 	return []runtime.ServeMuxOption{
-		runtime.WithErrorHandler(errorHandler(cfg.withDefaults())),
+		runtime.WithForwardResponseRewriter(successEnvelope(cfg)),
+		runtime.WithErrorHandler(errorHandler(cfg)),
 		runtime.WithIncomingHeaderMatcher(headerMatcher),
 		runtime.WithMarshalerOption(runtime.MIMEWildcard, &runtime.JSONPb{
 			MarshalOptions:   protojson.MarshalOptions{UseProtoNames: true},
 			UnmarshalOptions: protojson.UnmarshalOptions{DiscardUnknown: true},
 		}),
+	}
+}
+
+// responseBody is implemented by the wrappers grpc-gateway generates for
+// routes with a response_body selector.
+type responseBody interface {
+	XXX_ResponseBody() any
+}
+
+// successEnvelope wraps each response message in the success envelope. The
+// title and detail come from the catalog, scoped to the RPC's full method
+// like error lookups. Server-streaming responses get one envelope per
+// message.
+func successEnvelope(cfg GatewayConfig) runtime.ForwardResponseRewriter {
+	return func(ctx context.Context, resp proto.Message) (any, error) {
+		var data any = resp
+		if rb, ok := resp.(responseBody); ok {
+			data = rb.XXX_ResponseBody()
+		}
+
+		title, detail := cfg.SuccessCode, ""
+		if cfg.Catalog != nil {
+			method, _ := runtime.RPCMethod(ctx)
+			feature := ""
+			if method != "" {
+				feature = cfg.FeatureType(method)
+			}
+			msg := cfg.Catalog.Lookup(ctx, feature, cfg.SuccessCode)
+			title, detail = msg.Title, msg.Desc
+		}
+
+		return map[string]any{
+			"code":        cfg.SuccessCode,
+			"code_client": cfg.SuccessClientCode,
+			"title":       title,
+			"detail":      detail,
+			"data":        data,
+		}, nil
 	}
 }
 
@@ -143,10 +207,14 @@ func errorHandler(cfg GatewayConfig) runtime.ErrorHandlerFunc {
 		if id := traceID(ctx, r); id != "" {
 			body["trace_id"] = id
 		}
+		data := map[string]string{}
 		for k, v := range meta {
-			if _, reserved := body[k]; !reserved && k != MetaFeature {
-				body[k] = v
+			if k != MetaFeature && k != MetaClientCode {
+				data[k] = v
 			}
+		}
+		if len(data) > 0 {
+			body["data"] = data
 		}
 
 		w.Header().Set("Content-Type", ProblemContentType)

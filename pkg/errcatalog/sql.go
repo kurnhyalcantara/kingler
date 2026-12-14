@@ -15,10 +15,10 @@ import (
 const (
 	// TableFeature holds messages scoped to a feature type. Columns:
 	// rc, type, title, description. Resolved by (rc, type).
-	TableFeature = "error_feature"
-	// TableGeneral holds messages shared by all features. Columns:
-	// rc, title, description. Resolved by rc.
-	TableGeneral = "error_general"
+	TableFeature = "rc_feature"
+	// TableGeneral holds messages shared by all features, including the
+	// success code "00". Columns: rc, title, description. Resolved by rc.
+	TableGeneral = "rc_general"
 )
 
 const defaultCacheTTL = 10 * time.Minute
