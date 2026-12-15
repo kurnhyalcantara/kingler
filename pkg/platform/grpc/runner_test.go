@@ -162,3 +162,48 @@ func TestRunWorkerErrorShutsDown(t *testing.T) {
 		t.Fatal("Run did not return after worker failure")
 	}
 }
+
+func TestRunServesHTTPWithoutGRPC(t *testing.T) {
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := lis.Addr().String()
+	_ = lis.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(ctx, RunnerConfig{
+			HTTPHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTeapot) }),
+			HTTPAddr:    addr,
+		})
+	}()
+
+	var resp *http.Response
+	for range 50 {
+		if resp, err = http.Get("http://" + addr); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil {
+		t.Fatalf("http server not reachable: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusTeapot {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("run: %v", err)
+	}
+}
+
+func TestRunRequiresGRPCAddrWithServer(t *testing.T) {
+	srv, _ := NewServer()
+	if err := Run(context.Background(), RunnerConfig{GRPCServer: srv}); err == nil {
+		t.Fatal("expected error when GRPCServer is set without GRPCAddr")
+	}
+}

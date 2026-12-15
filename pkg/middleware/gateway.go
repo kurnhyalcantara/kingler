@@ -105,6 +105,10 @@ func (c GatewayConfig) withDefaults() GatewayConfig {
 // success envelope, RFC 7807 error rendering, snake_case JSON field names,
 // and propagation of the authorization and x-request-id headers into gRPC
 // metadata. Call it with no argument for the default configuration.
+//
+// Deprecated: serve REST with httpapi.NewRouter and render with
+// httpapi.Renderer, which implements the same response contract without
+// grpc-gateway.
 func GatewayOptions(cfgs ...GatewayConfig) []runtime.ServeMuxOption {
 	var cfg GatewayConfig
 	if len(cfgs) > 0 {
