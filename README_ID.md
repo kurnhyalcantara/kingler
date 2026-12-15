@@ -22,7 +22,7 @@ Semuanya berada di satu folder `pkg/` tingkat atas.
 | `pkg/platform/jwt` | Penandatanganan & verifikasi access token HS256 |
 | `pkg/platform/logger` | Logger slog terstruktur dengan korelasi trace OTel |
 | `pkg/platform/telemetry` | Tracing OpenTelemetry + metrik Prometheus |
-| `pkg/platform/grpc` | Server gRPC, mux grpc-gateway, klien keluar & registry, service runner |
+| `pkg/platform/grpc` | Server gRPC, klien keluar & registry, service runner (gRPC dan/atau HTTP); mux grpc-gateway (deprecated) |
 | `pkg/platform/kafka` | Klien Kafka (franz-go, ter-instrumentasi OTel) dan consume loop at-least-once |
 | `pkg/platform/outbox` | Transactional outbox: `Insert` di transaksimu, `Relay` menerbitkan ke Kafka |
 | `pkg/platform/inbox` | Consumer idempoten lewat tabel `processed_events` |
@@ -32,7 +32,8 @@ Semuanya berada di satu folder `pkg/` tingkat atas.
 | `pkg/ctxutil` | Nilai context bertipe yang terikat request (identitas, request id) |
 | `pkg/pagination` | Normalisasi limit/offset untuk endpoint list |
 | `pkg/constants` | Nama header dan konstanta skema autentikasi bersama |
-| `pkg/middleware` | Interceptor unary gRPC + opsi gateway |
+| `pkg/middleware` | Interceptor unary gRPC sisi server/klien; opsi grpc-gateway (deprecated) |
+| `pkg/httpapi` | Delivery REST: router chi, middleware HTTP, renderer kontrak respons, allowlist pemanggil |
 
 ## Konfigurasi: default + satu struct Config
 
@@ -96,6 +97,67 @@ tel, err := telemetry.New(ctx, &telemetry.Config{
 defer tel.Shutdown(ctx)
 ```
 
+### Server REST: chi + OpenAPI
+
+`pkg/httpapi` melayani REST langsung dengan router chi, tanpa grpc-gateway
+maupun hop gRPC. Handler-nya adalah strict server yang di-generate
+oapi-codegen dari kontrak OpenAPI; `httpapi.Renderer` merender kontrak
+respons.
+
+```go
+import "github.com/kurnhyalcantara/kingler/pkg/httpapi"
+
+rend := httpapi.Renderer{
+    Catalog:        catalog,                              // errcatalog.Catalog
+    TypeBaseURL:    "https://auth.bank.com/errors/",
+    HTTPOverride:   map[string]int{"ERR-RATE-001": 429},  // pertahankan status asli untuk kode ini
+    BadRequestCode: "ERR-REQUEST-003",                    // body atau parameter yang tidak bisa di-decode
+}
+router := httpapi.NewRouter(httpapi.RouterConfig{
+    Renderer: rend,
+    Logger:   log,
+    Tracing:  true,
+    Callers:  httpapi.CallerConfig{Allowed: cfg.RESTCallers}, // SPIFFE ID yang boleh memanggil port REST
+})
+
+// strict server oapi-codegen (type dan interface di-generate dari openapi.yaml)
+strict := api.NewStrictHandlerWithOptions(impl, nil, api.StrictHTTPServerOptions{
+    RequestErrorHandlerFunc:  rend.RequestError, // body tidak valid
+    ResponseErrorHandlerFunc: rend.Error,        // galat dari impl
+})
+api.HandlerWithOptions(strict, api.ChiServerOptions{
+    BaseRouter:       router,
+    ErrorHandlerFunc: rend.RequestError, // parameter path/query tidak valid
+})
+
+// route yang butuh bearer access token
+router.Group(func(r chi.Router) {
+    r.Use(httpapi.Authenticate(tokens, rend, nil))
+    // ...
+})
+```
+
+- `NewRouter` memasang, dari paling luar: `RequestID`, `Tracing` (opsional),
+  `Logging`, `Envelope`, `Recovery`, `CallerAllowlist` (bila
+  `Callers.Allowed` diisi). Request tanpa route dirender sebagai error sistem
+  dengan 404/405.
+- **Sukses:** handler menjawab dengan `{"data": ...}`, sesuai bentuk di
+  kontrak. `Envelope` menambahkan `code`/`code_client` (`00`), `title`/`detail`
+  dari katalog, `"data": {}` bila tanpa payload, dan memaksa HTTP 200 (handler
+  yang menjawab 204 juga menjadi envelope).
+- **Galat:** kembalikan `*apperror.Error` dari handler. Renderer menulis
+  dokumen RFC 7807 dengan aturan yang sama seperti jalur gRPC: kode bisnis
+  dengan `BusinessStatus` (200) kecuali di-override, `Mask`, field `WithData`
+  di dalam `data`, dan selain itu menjadi `ERR-SYSTEM-001` dengan status asli
+  kategorinya, tanpa membocorkan pesan.
+- **Cakupan katalog:** `type` katalog berupa `"METHOD /route/pattern"`
+  (mis. `POST /api/v1/auth/login`); ganti lewat `Renderer.Feature`.
+- **Allowlist pemanggil:** `CallerAllowlist` membaca SPIFFE ID peer mTLS dari
+  `X-Forwarded-Client-Cert` dan menolak pemanggil lain dengan HTTP 403 dan
+  `ERR-ACCESS-001`, termasuk request tanpa header tersebut. Konfigurasikan
+  sidecar dengan `forwardClientCertDetails: SANITIZE_SET`, dan pakai daftar
+  yang sama dengan yang men-generate `AuthorizationPolicy` Istio untuk port itu.
+
 ### Server gRPC + middleware
 
 ```go
@@ -111,11 +173,17 @@ srv, health := kgrpc.NewServer(
     middleware.Auth(tokens, protectedMethods),
     middleware.AppError(),
 )
-
-mux := kgrpc.NewGatewayMux(middleware.GatewayOptions()...)
 ```
 
+Jalankan server gRPC hanya untuk yang memang butuh gRPC: RPC antar service dan
+streaming. API publik memakai REST (lihat di atas).
+
 ### Error bisnis: usecase → interceptor → gateway
+
+> Bagian grpc-gateway di bawah (`GatewayOptions`, `NewGatewayMux`,
+> `NewLoopbackClient`) sudah deprecated. `httpapi.Renderer` menerapkan aturan
+> yang sama untuk REST tanpa grpc-gateway. Bagian gRPC (`AppError`,
+> `ErrorInfo`) tetap berlaku.
 
 Usecase mengembalikan `*apperror.Error` yang diberi business code dan kode yang
 harus dilihat aplikasi klien. `middleware.AppError()` memetakan kategorinya ke
@@ -205,6 +273,9 @@ if err != nil {
 
 ### Envelope sukses
 
+> Deprecated bersama `GatewayOptions`; di REST, `httpapi.Envelope` merender
+> envelope yang sama.
+
 `GatewayOptions` yang sama membungkus setiap respons REST yang sukses. Pesan
 respons RPC ditaruh di `data` (`{}` untuk pesan kosong seperti
 `google.protobuf.Empty`), dan `title`/`detail` diambil dari katalog untuk kode
@@ -288,13 +359,14 @@ clients, err := kgrpc.NewClients(kgrpc.ClientsConfig{
 srv, _ := kgrpc.NewServer(/* interceptors */)
 // pb.RegisterMyServiceServer(srv, impl)
 
-// Layani gRPC + gateway, tangkap SIGINT/SIGTERM, shutdown dengan graceful, lalu
+// Layani gRPC dan/atau HTTP, tangkap SIGINT/SIGTERM, shutdown dengan graceful, lalu
 // lepaskan resource lewat OnShutdown. Memblokir sampai proses dihentikan.
+// GRPCServer opsional: biarkan nil bila service tidak mengekspos gRPC.
 err = kgrpc.Run(context.Background(), kgrpc.RunnerConfig{
-    GRPCServer:     srv,
-    GRPCAddr:       ":50051",
-    GatewayHandler: mux,
-    HTTPAddr:       ":8081",
+    GRPCServer:  srv,
+    GRPCAddr:    ":50051",
+    HTTPHandler: router, // httpapi.NewRouter
+    HTTPAddr:    ":8081",
     OnShutdown: []func(context.Context) error{
         clients.Close,
         tel.Shutdown,

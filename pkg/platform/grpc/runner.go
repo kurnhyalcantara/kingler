@@ -19,16 +19,24 @@ import (
 // RunnerConfig configures the service runner. It owns the listeners and the
 // shutdown sequence; the composition root still registers its own services on
 // GRPCServer (via generated RegisterXxxServer calls) before invoking Run.
+// At least one of GRPCServer and HTTPHandler is required.
 type RunnerConfig struct {
-	// GRPCServer is the server to serve, typically from NewServer. Required.
+	// GRPCServer, when non-nil, is served on GRPCAddr, typically from
+	// NewServer. Leave it nil when the service exposes no gRPC (no internal
+	// or streaming RPC has shipped).
 	GRPCServer *grpclib.Server
-	// GRPCAddr is the listen address for gRPC, e.g. ":50051". Required.
+	// GRPCAddr is the listen address for gRPC, e.g. ":50051". Required when
+	// GRPCServer is set.
 	GRPCAddr string
-	// GatewayHandler, when non-nil, is served over HTTP on HTTPAddr,
-	// typically the ServeMux from NewGatewayMux.
+	// HTTPHandler, when non-nil, is served over HTTP on HTTPAddr, typically
+	// the router from httpapi.NewRouter.
+	HTTPHandler http.Handler
+	// GatewayHandler is the former name of HTTPHandler.
+	//
+	// Deprecated: use HTTPHandler.
 	GatewayHandler http.Handler
-	// HTTPAddr is the listen address for the gateway, e.g. ":8080".
-	// Required when GatewayHandler is set.
+	// HTTPAddr is the listen address for HTTP, e.g. ":8080". Required when
+	// HTTPHandler is set.
 	HTTPAddr string
 	// ShutdownTimeout bounds graceful shutdown. Defaults to 15s.
 	ShutdownTimeout time.Duration
@@ -54,55 +62,62 @@ func (c RunnerConfig) applyDefaults() RunnerConfig {
 	if c.Logger == nil {
 		c.Logger = slog.Default()
 	}
+	if c.HTTPHandler == nil {
+		c.HTTPHandler = c.GatewayHandler
+	}
 	return c
 }
 
-// Run starts the gRPC server and, if configured, the grpc-gateway HTTP server,
-// blocking until ctx is cancelled, an OS signal (SIGINT/SIGTERM) arrives, or a
-// server fails. It then performs an ordered graceful shutdown (gRPC
-// GracefulStop, HTTP Shutdown) and runs the OnShutdown hooks, returning any
-// joined errors.
+// Run starts the configured servers (gRPC and/or HTTP) and workers, blocking
+// until ctx is cancelled, an OS signal (SIGINT/SIGTERM) arrives, or a server
+// fails. It then performs an ordered graceful shutdown (gRPC GracefulStop,
+// HTTP Shutdown) and runs the OnShutdown hooks, returning any joined errors.
 func Run(ctx context.Context, cfg RunnerConfig) error {
 	cfg = cfg.applyDefaults()
 
-	if cfg.GRPCServer == nil {
-		return errors.New("grpc: runner GRPCServer is required")
+	if cfg.GRPCServer == nil && cfg.HTTPHandler == nil {
+		return errors.New("grpc: runner needs a GRPCServer or an HTTPHandler")
 	}
-	if cfg.GRPCAddr == "" {
-		return errors.New("grpc: runner GRPCAddr is required")
+	if cfg.GRPCServer != nil && cfg.GRPCAddr == "" {
+		return errors.New("grpc: runner GRPCAddr is required when GRPCServer is set")
 	}
-	if cfg.GatewayHandler != nil && cfg.HTTPAddr == "" {
-		return errors.New("grpc: runner HTTPAddr is required when GatewayHandler is set")
+	if cfg.HTTPHandler != nil && cfg.HTTPAddr == "" {
+		return errors.New("grpc: runner HTTPAddr is required when HTTPHandler is set")
 	}
 
 	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	grpcLis, err := net.Listen("tcp", cfg.GRPCAddr)
-	if err != nil {
-		return fmt.Errorf("grpc: listen %s: %w", cfg.GRPCAddr, err)
+	var grpcLis net.Listener
+	if cfg.GRPCServer != nil {
+		var err error
+		if grpcLis, err = net.Listen("tcp", cfg.GRPCAddr); err != nil {
+			return fmt.Errorf("grpc: listen %s: %w", cfg.GRPCAddr, err)
+		}
 	}
 
 	var httpSrv *http.Server
-	if cfg.GatewayHandler != nil {
-		httpSrv = &http.Server{Addr: cfg.HTTPAddr, Handler: cfg.GatewayHandler}
+	if cfg.HTTPHandler != nil {
+		httpSrv = &http.Server{Addr: cfg.HTTPAddr, Handler: cfg.HTTPHandler, ReadHeaderTimeout: 10 * time.Second}
 	}
 
 	g, gctx := errgroup.WithContext(ctx)
 
-	g.Go(func() error {
-		cfg.Logger.Info("grpc server listening", "addr", grpcLis.Addr().String())
-		if err := cfg.GRPCServer.Serve(grpcLis); err != nil && !errors.Is(err, grpclib.ErrServerStopped) {
-			return fmt.Errorf("grpc: serve: %w", err)
-		}
-		return nil
-	})
+	if cfg.GRPCServer != nil {
+		g.Go(func() error {
+			cfg.Logger.Info("grpc server listening", "addr", grpcLis.Addr().String())
+			if err := cfg.GRPCServer.Serve(grpcLis); err != nil && !errors.Is(err, grpclib.ErrServerStopped) {
+				return fmt.Errorf("grpc: serve: %w", err)
+			}
+			return nil
+		})
+	}
 
 	if httpSrv != nil {
 		g.Go(func() error {
-			cfg.Logger.Info("gateway listening", "addr", cfg.HTTPAddr)
+			cfg.Logger.Info("http server listening", "addr", cfg.HTTPAddr)
 			if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-				return fmt.Errorf("grpc: gateway serve: %w", err)
+				return fmt.Errorf("grpc: http serve: %w", err)
 			}
 			return nil
 		})
@@ -126,10 +141,12 @@ func Run(ctx context.Context, cfg RunnerConfig) error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 		defer cancel()
 
-		cfg.GRPCServer.GracefulStop()
+		if cfg.GRPCServer != nil {
+			cfg.GRPCServer.GracefulStop()
+		}
 		if httpSrv != nil {
 			if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-				return fmt.Errorf("grpc: gateway shutdown: %w", err)
+				return fmt.Errorf("grpc: http shutdown: %w", err)
 			}
 		}
 		return nil

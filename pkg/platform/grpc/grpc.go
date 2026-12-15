@@ -28,12 +28,17 @@ func NewServer(interceptors ...grpclib.UnaryServerInterceptor) (*grpclib.Server,
 
 // NewGatewayMux builds the grpc-gateway ServeMux. Behavioral options
 // (error handlers, header matchers) are passed in by the composition root.
+//
+// Deprecated: serve REST with httpapi.NewRouter and handlers generated from an
+// OpenAPI contract instead of translating gRPC through grpc-gateway.
 func NewGatewayMux(opts ...runtime.ServeMuxOption) *runtime.ServeMux {
 	return runtime.NewServeMux(opts...)
 }
 
 // NewLoopbackClient returns a client connection to this process's own gRPC
 // port, used by the gateway to forward translated REST calls.
+//
+// Deprecated: only grpc-gateway needs it; see NewGatewayMux.
 func NewLoopbackClient(grpcPort int) (*grpclib.ClientConn, error) {
 	return NewClient(ClientConfig{Target: fmt.Sprintf("localhost:%d", grpcPort)})
 }

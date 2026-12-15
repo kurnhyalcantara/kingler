@@ -22,7 +22,7 @@ Everything lives under a single top-level `pkg/` folder.
 | `pkg/platform/jwt` | HS256 access-token signing & verification |
 | `pkg/platform/logger` | Structured slog logger with OTel trace correlation |
 | `pkg/platform/telemetry` | OpenTelemetry tracing + Prometheus metrics |
-| `pkg/platform/grpc` | gRPC server, grpc-gateway mux, outbound clients & registry, service runner |
+| `pkg/platform/grpc` | gRPC server, outbound clients & registry, service runner (gRPC and/or HTTP); grpc-gateway mux (deprecated) |
 | `pkg/platform/kafka` | Kafka client (franz-go, OTel-instrumented) and at-least-once consume loop |
 | `pkg/platform/outbox` | Transactional outbox: `Insert` in your tx, `Relay` publishes to Kafka |
 | `pkg/platform/inbox` | Idempotent consumers via a `processed_events` table |
@@ -32,7 +32,8 @@ Everything lives under a single top-level `pkg/` folder.
 | `pkg/ctxutil` | Typed request-scoped context values (identity, request id) |
 | `pkg/pagination` | Limit/offset normalization for list endpoints |
 | `pkg/constants` | Shared header names and auth scheme constants |
-| `pkg/middleware` | gRPC unary interceptors + gateway options |
+| `pkg/middleware` | gRPC unary server/client interceptors; grpc-gateway options (deprecated) |
+| `pkg/httpapi` | REST delivery: chi router, HTTP middleware, response contract renderer, caller allowlist |
 
 ## Configuration: defaults + a single Config struct
 
@@ -95,6 +96,65 @@ tel, err := telemetry.New(ctx, &telemetry.Config{
 defer tel.Shutdown(ctx)
 ```
 
+### REST server: chi + OpenAPI
+
+`pkg/httpapi` serves REST directly with a chi router, without grpc-gateway or
+a gRPC hop. Handlers are the strict server that oapi-codegen generates from
+the OpenAPI contract; `httpapi.Renderer` renders the response contract.
+
+```go
+import "github.com/kurnhyalcantara/kingler/pkg/httpapi"
+
+rend := httpapi.Renderer{
+    Catalog:        catalog,                              // errcatalog.Catalog
+    TypeBaseURL:    "https://auth.bank.com/errors/",
+    HTTPOverride:   map[string]int{"ERR-RATE-001": 429},  // keep a real status for these
+    BadRequestCode: "ERR-REQUEST-003",                    // undecodable body or parameters
+}
+router := httpapi.NewRouter(httpapi.RouterConfig{
+    Renderer: rend,
+    Logger:   log,
+    Tracing:  true,
+    Callers:  httpapi.CallerConfig{Allowed: cfg.RESTCallers}, // SPIFFE IDs allowed on the REST port
+})
+
+// oapi-codegen strict server (types and interface generated from openapi.yaml)
+strict := api.NewStrictHandlerWithOptions(impl, nil, api.StrictHTTPServerOptions{
+    RequestErrorHandlerFunc:  rend.RequestError, // malformed body
+    ResponseErrorHandlerFunc: rend.Error,        // errors returned by impl
+})
+api.HandlerWithOptions(strict, api.ChiServerOptions{
+    BaseRouter:       router,
+    ErrorHandlerFunc: rend.RequestError, // malformed path/query parameters
+})
+
+// routes that need a bearer access token
+router.Group(func(r chi.Router) {
+    r.Use(httpapi.Authenticate(tokens, rend, nil))
+    // ...
+})
+```
+
+- `NewRouter` installs, outermost first: `RequestID`, `Tracing` (optional),
+  `Logging`, `Envelope`, `Recovery`, `CallerAllowlist` (when `Callers.Allowed`
+  is set). Unrouted requests render as system errors with 404/405.
+- **Success:** a handler answers with `{"data": ...}`, the shape the contract
+  declares. `Envelope` adds `code`/`code_client` (`00`), `title`/`detail` from
+  the catalog, `"data": {}` when there is no payload, and forces HTTP 200 (a
+  handler answering 204 also becomes the envelope).
+- **Errors:** return an `*apperror.Error` from the handler. The renderer
+  writes the RFC 7807 document with the same rules as the gRPC path:
+  business codes with `BusinessStatus` (200) unless overridden, `Mask`,
+  `WithData` fields under `data`, and anything else as `ERR-SYSTEM-001` with
+  the category's real status, without leaking the message.
+- **Catalog scope:** the catalog `type` is `"METHOD /route/pattern"` (for
+  example `POST /api/v1/auth/login`); override with `Renderer.Feature`.
+- **Caller allowlist:** `CallerAllowlist` reads the mTLS peer's SPIFFE ID from
+  `X-Forwarded-Client-Cert` and rejects anyone else with HTTP 403 and
+  `ERR-ACCESS-001`, including requests without the header. Configure the
+  sidecar with `forwardClientCertDetails: SANITIZE_SET`, and use the same list
+  that generates the port's Istio `AuthorizationPolicy`.
+
 ### gRPC server + middleware
 
 ```go
@@ -110,11 +170,17 @@ srv, health := kgrpc.NewServer(
     middleware.Auth(tokens, protectedMethods),
     middleware.AppError(),
 )
-
-mux := kgrpc.NewGatewayMux(middleware.GatewayOptions()...)
 ```
 
+Run a gRPC server only for what needs gRPC: service-to-service RPCs and
+streaming. Public APIs are REST (see above).
+
 ### Business errors: usecase → interceptor → gateway
+
+> The grpc-gateway parts below (`GatewayOptions`, `NewGatewayMux`,
+> `NewLoopbackClient`) are deprecated. `httpapi.Renderer` applies the same
+> rules to REST without grpc-gateway. The gRPC parts (`AppError`,
+> `ErrorInfo`) stay as they are.
 
 Usecases return `*apperror.Error` tagged with a business code and the code the
 client app should see. `middleware.AppError()` maps the category to a gRPC code
@@ -204,6 +270,9 @@ if err != nil {
 
 ### Success envelope
 
+> Deprecated together with `GatewayOptions`; on REST, `httpapi.Envelope`
+> renders the same envelope.
+
 The same `GatewayOptions` wrap every successful REST response. The RPC
 response message goes under `data` (`{}` for an empty message such as
 `google.protobuf.Empty`), and `title`/`detail` come from the catalog for the
@@ -285,13 +354,14 @@ clients, err := kgrpc.NewClients(kgrpc.ClientsConfig{
 srv, _ := kgrpc.NewServer(/* interceptors */)
 // pb.RegisterMyServiceServer(srv, impl)
 
-// Serve gRPC + gateway, trap SIGINT/SIGTERM, shut down gracefully, then
+// Serve gRPC and/or HTTP, trap SIGINT/SIGTERM, shut down gracefully, then
 // release resources via OnShutdown. Blocks until the process is stopped.
+// GRPCServer is optional: leave it nil when the service exposes no gRPC.
 err = kgrpc.Run(context.Background(), kgrpc.RunnerConfig{
-    GRPCServer:     srv,
-    GRPCAddr:       ":50051",
-    GatewayHandler: mux,
-    HTTPAddr:       ":8081",
+    GRPCServer:  srv,
+    GRPCAddr:    ":50051",
+    HTTPHandler: router, // httpapi.NewRouter
+    HTTPAddr:    ":8081",
     OnShutdown: []func(context.Context) error{
         clients.Close,
         tel.Shutdown,
