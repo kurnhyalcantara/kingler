@@ -27,14 +27,6 @@ platform.
 Setiap `Config` memakai nilai default untuk field opsional yang kosong. Aturan
 yang diimplementasikan ada di dokumen Konvensi Platform.
 
-## Pemakaian lokal
-
-Module ini belum dipublikasikan. Service memakainya dari folder sebelah:
-
-```
-replace github.com/kurnhyalcantara/kingler => ../kingler
-```
-
 ## Perintah
 
 `make test`, `make lint`, dan `make tidy`.
